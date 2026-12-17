@@ -148,18 +148,44 @@ jobs:
           $pin = 'f585ab6eda9b1411034548c131bb0dc30c6f5f9e'
           $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
           $checkoutDirs = @(Get-ChildItem (Join-Path $cargoHome 'git/checkouts') -Directory | Where-Object { $_.Name -like 'stream-server-*' } | Get-ChildItem -Directory)
-          $matches = @($checkoutDirs | Where-Object { (git -C $_.FullName rev-parse HEAD 2>$null) -eq $pin })
-          if ($matches.Count -ne 1) { throw "Expected exactly one pinned stream-server checkout; found $($matches.Count)" }
-          $root = $matches[0].FullName
+          $pinnedCheckouts = @($checkoutDirs | Where-Object { (git -C $_.FullName rev-parse HEAD 2>$null) -eq $pin })
+          if ($pinnedCheckouts.Count -ne 1) { throw "Expected exactly one pinned stream-server checkout; found $($pinnedCheckouts.Count)" }
+          $root = $pinnedCheckouts[0].FullName
           $patch = Join-Path $env:GITHUB_WORKSPACE 'patches/libtorrent-utf8.patch'
-          git -C $root apply --check $patch
-          if ($LASTEXITCODE -ne 0) { throw 'UTF-8 patch check failed' }
-          git -C $root apply $patch
-          if ($LASTEXITCODE -ne 0) { throw 'UTF-8 patch application failed' }
           $wrapper = Join-Path $root 'bindings/libtorrent-sys/cpp/wrapper.cpp'
-          $source = Get-Content $wrapper -Raw
+          # Cargo's Windows checkout may use CRLF while the unified diff uses LF.
+          # Apply each hunk against normalized exact context, without relying on
+          # Git's working-tree EOL settings. Abort if any hunk is missing/ambiguous.
+          $source = [IO.File]::ReadAllText($wrapper).Replace("`r`n", "`n")
+          $diff = [IO.File]::ReadAllText($patch).Replace("`r`n", "`n")
+          $hunks = [regex]::Split($diff, '(?m)^@@ [^\n]+ @@[^\n]*\n')
+          if ($hunks.Length -lt 2) { throw 'No patch hunks found' }
+          $applied = 0
+          foreach ($hunk in ($hunks | Select-Object -Skip 1)) {
+            $before = [Collections.Generic.List[string]]::new()
+            $after = [Collections.Generic.List[string]]::new()
+            foreach ($line in ($hunk -split "`n")) {
+              if ($line.Length -eq 0) { continue }
+              switch ($line[0]) {
+                ' ' { $before.Add($line.Substring(1)); $after.Add($line.Substring(1)) }
+                '-' { $before.Add($line.Substring(1)) }
+                '+' { $after.Add($line.Substring(1)) }
+                default { throw "Unexpected patch line: $line" }
+              }
+            }
+            $old = ($before -join "`n") + "`n"
+            $new = ($after -join "`n") + "`n"
+            $first = $source.IndexOf($old, [StringComparison]::Ordinal)
+            $last = $source.LastIndexOf($old, [StringComparison]::Ordinal)
+            if ($first -lt 0 -or $first -ne $last) { throw "Patch hunk $($applied + 1) has missing or ambiguous context" }
+            $source = $source.Substring(0, $first) + $new + $source.Substring($first + $old.Length)
+            $applied++
+          }
+          if ($applied -ne 10) { throw "Expected 10 UTF-8 patch hunks; applied $applied" }
           if (-not $source.Contains('info.message = rust::String::lossy(a->message());')) { throw 'Patched alert conversion missing' }
           if ($source.Contains('info.message = rust::String(a->message());')) { throw 'Unsafe alert conversion remains' }
+          [IO.File]::WriteAllText($wrapper, $source, [Text.UTF8Encoding]::new($false))
+          Write-Output "Applied $applied verified UTF-8 patch hunks"
           git -C $root diff --stat
       - name: Build release
         run: cargo build --locked --release --package stremio-native
