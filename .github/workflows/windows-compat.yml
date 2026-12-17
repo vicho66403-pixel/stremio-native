@@ -35,38 +35,90 @@ jobs:
         with:
           toolchain: nightly-2026-07-31
           targets: x86_64-pc-windows-msvc
-      - name: Provide libclang for autocxx bindings
+      - name: Provide compatible libclang (22+) and verify MSVC headers
         shell: pwsh
         run: |
-          # async-sevenz and async-rar run autocxx-bindgen, which needs
-          # libclang. The Linux job gets it from libclang-dev; on Windows it is
-          # only there when the runner image happens to ship LLVM, and the
-          # Blacksmith image does not. Prefer a copy already on the image (VS
-          # Build Tools bundles one), install LLVM only as a fallback, and pin
-          # LIBCLANG_PATH so clang-sys does not have to guess.
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $minimum = 22
           $roots = @(
             'C:\Program Files\LLVM\bin',
-            'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin',
-            'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin'
+            'C:\Program Files (x86)\LLVM\bin'
           )
-          function Find-LibClang {
-            foreach ($root in $roots) {
-              if (Test-Path (Join-Path $root 'libclang.dll')) { return $root }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (Test-Path $vswhere) {
+            foreach ($vs in (& $vswhere -all -products '*' -property installationPath)) {
+              $roots += (Join-Path $vs 'VC\Tools\Llvm\x64\bin')
+              $roots += (Join-Path $vs 'VC\Tools\Llvm\bin')
             }
-            return $null
           }
-
-          $llvmBin = Find-LibClang
+          $probe = Join-Path $env:RUNNER_TEMP 'compat-clang-probe.cpp'
+          @('#include <string>', '#include <windows.h>', 'int main() { std::string s; return 0; }') |
+            Set-Content -LiteralPath $probe -Encoding utf8
+          function Test-LibClang {
+            param([string] $root)
+            $clang = Join-Path $root 'clang.exe'
+            $libclang = Join-Path $root 'libclang.dll'
+            if (!(Test-Path $clang) -or !(Test-Path $libclang)) { return $false }
+            $version = (& $clang --version 2>&1 | Select-Object -First 1).ToString()
+            Write-Host "Checking $root : $version"
+            $verMatch = [regex]::Match($version, 'clang version (\d+)')
+            if (!$verMatch.Success -or [int]$verMatch.Groups[1].Value -lt $minimum) { return $false }
+            # Verify the actual DLL can be loaded; it may differ from clang.exe.
+            $env:LLVM_CANDIDATE = $root
+            $dllVersion = (@'
+          import ctypes as c
+          import os
+          root = os.environ["LLVM_CANDIDATE"]
+          dll_dir = os.add_dll_directory(root)
+          lib = c.CDLL(os.path.join(root, "libclang.dll"))
+          class CXString(c.Structure):
+              _fields_ = [("data", c.c_void_p), ("private_flags", c.c_uint)]
+          lib.clang_getClangVersion.restype = CXString
+          lib.clang_getCString.argtypes = [CXString]
+          lib.clang_getCString.restype = c.c_char_p
+          lib.clang_disposeString.argtypes = [CXString]
+          version = lib.clang_getClangVersion()
+          print(lib.clang_getCString(version).decode("utf-8"))
+          lib.clang_disposeString(version)
+          '@ | python - 2>&1 | Out-String).Trim()
+            Write-Host "libclang DLL: $dllVersion"
+            $verMatch = [regex]::Match($dllVersion, 'clang version (\d+)')
+            if ($LASTEXITCODE -ne 0 -or !$verMatch.Success -or [int]$verMatch.Groups[1].Value -lt $minimum) { return $false }
+            $result = & $clang --target=x86_64-pc-windows-msvc -x c++ -std=c++17 -fsyntax-only $probe 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "MSVC-header syntax probe failed: $result"
+              return $false
+            }
+            $script:selectedClangVersion = $dllVersion
+            return $true
+          }
+          $llvmBin = $null
+          foreach ($candidate in ($roots | Select-Object -Unique)) {
+            if (Test-LibClang $candidate) { $llvmBin = $candidate; break }
+          }
           if (-not $llvmBin) {
-            Write-Output 'libclang.dll not present on the image; installing LLVM'
-            choco install llvm --no-progress --yes
-            $llvmBin = Find-LibClang
+            # Install a pinned official release, rather than disabling MSVC's
+            # compiler-version check.
+            $installer = Join-Path $env:RUNNER_TEMP 'LLVM-22.1.8-win64.exe'
+            $llvmRoot = Join-Path $env:RUNNER_TEMP 'llvm-22.1.8'
+            $url = 'https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-win64.exe'
+            $expected = '16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c'
+            curl.exe --fail --location --retry 5 --retry-all-errors --output $installer $url
+            if ($LASTEXITCODE -ne 0) { throw 'LLVM download failed' }
+            $actual = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "LLVM checksum mismatch: $actual" }
+            $process = Start-Process -FilePath $installer -ArgumentList @('/S', "/D=$llvmRoot") -Wait -PassThru -WindowStyle Hidden
+            if ($process.ExitCode -ne 0) { throw "LLVM installer failed: $($process.ExitCode)" }
+            $candidate = Join-Path $llvmRoot 'bin'
+            if (!(Test-LibClang $candidate)) { throw 'Pinned LLVM 22.1.8 failed the MSVC compatibility probe' }
+            $llvmBin = $candidate
           }
-          if (-not $llvmBin) {
-            throw "libclang.dll not found after installing LLVM; searched: $($roots -join '; ')"
-          }
-          Write-Output "Using libclang from $llvmBin"
+          Write-Host "Using compatible LLVM: $llvmBin ($selectedClangVersion)"
           "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CLANG_PATH=$(Join-Path $llvmBin 'clang.exe')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "COMPAT_LLVM_VERSION=$selectedClangVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
       - name: Export GitHub Actions cache environment for vcpkg
         uses: actions/github-script@v9
         with:
@@ -139,6 +191,14 @@ jobs:
         with:
           path: vcpkg_installed
           key: Windows-vcpkg-x86-64-v3-static-md-release-v1-${{ hashFiles('vcpkg.json', 'triplets/**', 'vcpkg-overlays/**') }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: windows-compat-v3
+          key: ${{ hashFiles('patches/libtorrent-utf8.patch') }}
+          env-vars: COMPAT_LLVM_VERSION
+          cache-on-failure: true
+          cache-all-crates: true
+          cache-bin: false
       - name: Fetch pinned Rust dependencies
         run: cargo fetch --locked --target x86_64-pc-windows-msvc
       - name: Patch pinned libtorrent FFI before compiling
@@ -177,7 +237,13 @@ jobs:
             $new = ($after -join "`n") + "`n"
             $first = $source.IndexOf($old, [StringComparison]::Ordinal)
             $last = $source.LastIndexOf($old, [StringComparison]::Ordinal)
-            if ($first -lt 0 -or $first -ne $last) { throw "Patch hunk $($applied + 1) has missing or ambiguous context" }
+            if ($first -lt 0) {
+              $newFirst = $source.IndexOf($new, [StringComparison]::Ordinal)
+              $newLast = $source.LastIndexOf($new, [StringComparison]::Ordinal)
+              if ($newFirst -ge 0 -and $newFirst -eq $newLast) { $applied++; continue }
+              throw "Patch hunk $($applied + 1) is missing or inconsistent"
+            }
+            if ($first -ne $last) { throw "Patch hunk $($applied + 1) has ambiguous context" }
             $source = $source.Substring(0, $first) + $new + $source.Substring($first + $old.Length)
             $applied++
           }
