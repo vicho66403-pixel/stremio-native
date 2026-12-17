@@ -1,0 +1,106 @@
+diff --git a/bindings/libtorrent-sys/cpp/wrapper.cpp b/bindings/libtorrent-sys/cpp/wrapper.cpp
+index b86c063..34f2fb5 100644
+--- a/bindings/libtorrent-sys/cpp/wrapper.cpp
++++ b/bindings/libtorrent-sys/cpp/wrapper.cpp
+@@ -225,8 +225,8 @@ static TorrentStatus make_torrent_status(const lt::torrent_status &ts) {
+   status.info_hash_v2 = ts.info_hashes.has_v2()
+                             ? sha256_to_hex(ts.info_hashes.v2)
+                             : rust::String("");
+-  status.name = rust::String(ts.name);
+-  status.save_path = rust::String(ts.save_path);
++  status.name = rust::String::lossy(ts.name);
++  status.save_path = rust::String::lossy(ts.save_path);
+   status.state = static_cast<int32_t>(ts.state);
+   status.total_size = ts.total;
+   status.total_done = ts.total_done;
+@@ -251,7 +251,7 @@ static TorrentStatus make_torrent_status(const lt::torrent_status &ts) {
+   status.has_metadata = ts.has_metadata;
+   status.sequential_download =
+       bool(ts.flags & lt::torrent_flags::sequential_download);
+-  status.current_tracker = rust::String(ts.current_tracker);
++  status.current_tracker = rust::String::lossy(ts.current_tracker);
+   status.next_announce_seconds = static_cast<int32_t>(
+       std::chrono::duration_cast<std::chrono::seconds>(ts.next_announce)
+           .count());
+@@ -263,7 +263,7 @@ static TorrentStatus make_torrent_status(const lt::torrent_status &ts) {
+   status.last_seen_complete = ts.last_seen_complete;
+   status.queue_position =
+       static_cast<int32_t>(static_cast<int>(ts.queue_position));
+-  status.error = ts.errc ? rust::String(ts.errc.message()) : rust::String("");
++  status.error = ts.errc ? rust::String::lossy(ts.errc.message()) : rust::String("");
+   return status;
+ }
+ 
+@@ -665,8 +665,11 @@ rust::Vec<AlertInfo> session_pop_alerts(Session &session) {
+     AlertInfo info;
+     info.alert_type = a->type();
+     info.category = static_cast<int32_t>(static_cast<uint32_t>(a->category()));
+-    info.what = rust::String(a->what());
+-    info.message = rust::String(a->message());
++    // libtorrent can emit localized non-UTF-8 OS diagnostics on Windows.
++    // Strict cxx::String conversion throws; an exception crossing this
++    // non-Result FFI boundary terminates the entire player.
++    info.what = rust::String::lossy(a->what());
++    info.message = rust::String::lossy(a->message());
+     info.timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          a->timestamp().time_since_epoch())
+                          .count();
+@@ -785,7 +788,7 @@ rust::String handle_get_info_hash_v2(TorrentHandle const &handle) {
+ }
+ 
+ rust::String handle_get_name(TorrentHandle const &handle) {
+-  return rust::String(
++  return rust::String::lossy(
+       handle.handle.status(lt::torrent_handle::query_name).name);
+ }
+ 
+@@ -922,8 +925,8 @@ rust::Vec<FileInfo> handle_get_files(TorrentHandle const &handle) {
+   for (lt::file_index_t i(0); i < files.end_file(); ++i) {
+     FileInfo info;
+     info.index = static_cast<int32_t>(static_cast<int>(i));
+-    info.path = rust::String(files.file_path(i));
+-    info.absolute_path = rust::String(ts.save_path + "/" + files.file_path(i));
++    info.path = rust::String::lossy(files.file_path(i));
++    info.absolute_path = rust::String::lossy(ts.save_path + "/" + files.file_path(i));
+     info.size = files.file_size(i);
+     info.downloaded =
+         file_progress.size() > static_cast<std::size_t>(static_cast<int>(i))
+@@ -1075,7 +1078,7 @@ rust::Vec<PeerInfo> handle_get_peers(TorrentHandle const &handle) {
+     auto const endpoint = p.remote_endpoint();
+     info.ip = rust::String(endpoint.address().to_string());
+     info.port = endpoint.port();
+-    info.client = rust::String(p.client);
++    info.client = rust::String::lossy(p.client);
+     info.download_rate = p.down_speed;
+     info.upload_rate = p.up_speed;
+     info.total_download = p.total_download;
+@@ -1108,7 +1111,7 @@ rust::Vec<TrackerInfo> handle_get_trackers(TorrentHandle const &handle) {
+   rust::Vec<TrackerInfo> result;
+   for (const auto &ae : handle.handle.trackers()) {
+     TrackerInfo info;
+-    info.url = rust::String(ae.url);
++    info.url = rust::String::lossy(ae.url);
+     info.tier = static_cast<int32_t>(ae.tier);
+     info.status = 1; // enabled
+     info.message = rust::String("");
+@@ -1125,7 +1128,7 @@ rust::Vec<TrackerInfo> handle_get_trackers(TorrentHandle const &handle) {
+         info.num_peers = ti.scrape_incomplete + ti.scrape_complete;
+         info.scrape_incomplete = ti.scrape_incomplete;
+         info.scrape_complete = ti.scrape_complete;
+-        info.message = rust::String(ti.message);
++        info.message = rust::String::lossy(ti.message);
+         break;
+       }
+     }
+@@ -1184,9 +1187,9 @@ AddTorrentParams parse_magnet_uri(rust::Str uri) {
+ 
+   AddTorrentParams result;
+   result.magnet_uri = rust::String(rust_str_to_std(uri));
+-  result.name = rust::String(p.name);
++  result.name = rust::String::lossy(p.name);
+   for (const auto &t : p.trackers)
+-    result.trackers.push_back(rust::String(t));
++    result.trackers.push_back(rust::String::lossy(t));
+   return result;
+ }
+ 

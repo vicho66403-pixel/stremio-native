@@ -1,0 +1,231 @@
+name: Windows compatibility build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-compat.yml'
+      - 'patches/libtorrent-utf8.patch'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-compat-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+  CARGO_HTTP_MULTIPLEXING: false
+
+jobs:
+  windows:
+    name: Windows x64 (UTF-8 compatibility)
+    runs-on: windows-2025
+    timeout-minutes: 360
+    env:
+      VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-07-31
+          targets: x86_64-pc-windows-msvc
+      - name: Provide libclang for autocxx bindings
+        shell: pwsh
+        run: |
+          # async-sevenz and async-rar run autocxx-bindgen, which needs
+          # libclang. The Linux job gets it from libclang-dev; on Windows it is
+          # only there when the runner image happens to ship LLVM, and the
+          # Blacksmith image does not. Prefer a copy already on the image (VS
+          # Build Tools bundles one), install LLVM only as a fallback, and pin
+          # LIBCLANG_PATH so clang-sys does not have to guess.
+          $roots = @(
+            'C:\Program Files\LLVM\bin',
+            'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin',
+            'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin'
+          )
+          function Find-LibClang {
+            foreach ($root in $roots) {
+              if (Test-Path (Join-Path $root 'libclang.dll')) { return $root }
+            }
+            return $null
+          }
+
+          $llvmBin = Find-LibClang
+          if (-not $llvmBin) {
+            Write-Output 'libclang.dll not present on the image; installing LLVM'
+            choco install llvm --no-progress --yes
+            $llvmBin = Find-LibClang
+          }
+          if (-not $llvmBin) {
+            throw "libclang.dll not found after installing LLVM; searched: $($roots -join '; ')"
+          }
+          Write-Output "Using libclang from $llvmBin"
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Export GitHub Actions cache environment for vcpkg
+        uses: actions/github-script@v9
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL);
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN);
+      - name: Restore vcpkg cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: vcpkg_installed
+          key: Windows-vcpkg-x86-64-v3-static-md-release-v1-${{ hashFiles('vcpkg.json', 'triplets/**', 'vcpkg-overlays/**') }}
+          restore-keys: |
+            Windows-vcpkg-x86-64-v3-static-md-release-v1-
+      - name: Prepare vcpkg with retries
+        shell: pwsh
+        run: |
+          # Reaching github.com from the Windows runners times out
+          # intermittently: both run-vcpkg's clone and its bootstrap download of
+          # vcpkg.exe have died on a ~21s connect timeout, failing a whole
+          # release build. run-vcpkg has no retry of its own, so do the two
+          # network steps here and hand it a directory already at the pinned
+          # commit with vcpkg.exe built -- it then skips straight to install.
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $dir = Join-Path $env:GITHUB_WORKSPACE 'vcpkg'
+          $commit = '84bab45d415d22042bd0b9081aea57f362da3f35'
+
+          function Invoke-WithRetry {
+            param([string] $What, [scriptblock] $Action)
+            for ($attempt = 1; $attempt -le 5; $attempt++) {
+              & $Action
+              if ($LASTEXITCODE -eq 0) { return }
+              Write-Output "$What failed with exit $LASTEXITCODE (attempt $attempt of 5)"
+              Start-Sleep -Seconds (5 * $attempt)
+            }
+            throw "$What did not succeed after 5 attempts"
+          }
+
+          if (-not (Test-Path (Join-Path $dir '.git'))) {
+            Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            Invoke-WithRetry 'vcpkg clone' {
+              git clone https://github.com/microsoft/vcpkg.git -n $dir
+            }
+          }
+          Invoke-WithRetry 'vcpkg checkout' { git -C $dir checkout --force $commit }
+          if (-not (Test-Path (Join-Path $dir 'vcpkg.exe'))) {
+            Invoke-WithRetry 'vcpkg bootstrap' {
+              & (Join-Path $dir 'bootstrap-vcpkg.bat')
+            }
+          }
+          Write-Output "vcpkg ready at $commit"
+      - name: Install optimized static libtorrent
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: "84bab45d415d22042bd0b9081aea57f362da3f35"
+          vcpkgDirectory: "${{ github.workspace }}/vcpkg"
+          doNotUpdateVcpkg: true
+          vcpkgJsonGlob: "vcpkg.json"
+          runVcpkgInstall: true
+        env:
+          VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed
+          VCPKG_DEFAULT_TRIPLET: x64-windows-v3-static-md-release
+          VCPKG_OVERLAY_TRIPLETS: ${{ github.workspace }}/triplets
+          VCPKG_OVERLAY_PORTS: ${{ github.workspace }}/vcpkg-overlays
+      - name: Save vcpkg cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: vcpkg_installed
+          key: Windows-vcpkg-x86-64-v3-static-md-release-v1-${{ hashFiles('vcpkg.json', 'triplets/**', 'vcpkg-overlays/**') }}
+      - name: Fetch pinned Rust dependencies
+        run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Patch pinned libtorrent FFI before compiling
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pin = 'f585ab6eda9b1411034548c131bb0dc30c6f5f9e'
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $checkoutDirs = @(Get-ChildItem (Join-Path $cargoHome 'git/checkouts') -Directory | Where-Object { $_.Name -like 'stream-server-*' } | Get-ChildItem -Directory)
+          $matches = @($checkoutDirs | Where-Object { (git -C $_.FullName rev-parse HEAD 2>$null) -eq $pin })
+          if ($matches.Count -ne 1) { throw "Expected exactly one pinned stream-server checkout; found $($matches.Count)" }
+          $root = $matches[0].FullName
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'patches/libtorrent-utf8.patch'
+          git -C $root apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw 'UTF-8 patch check failed' }
+          git -C $root apply $patch
+          if ($LASTEXITCODE -ne 0) { throw 'UTF-8 patch application failed' }
+          $wrapper = Join-Path $root 'bindings/libtorrent-sys/cpp/wrapper.cpp'
+          $source = Get-Content $wrapper -Raw
+          if (-not $source.Contains('info.message = rust::String::lossy(a->message());')) { throw 'Patched alert conversion missing' }
+          if ($source.Contains('info.message = rust::String(a->message());')) { throw 'Unsafe alert conversion remains' }
+          git -C $root diff --stat
+      - name: Build release
+        run: cargo build --locked --release --package stremio-native
+        env:
+          VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+          VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg_installed
+          VCPKGRS_TRIPLET: x64-windows-v3-static-md-release
+          PKG_CONFIG_PATH: ${{ github.workspace }}/vcpkg_installed/x64-windows-v3-static-md-release/lib/pkgconfig
+      - name: Stage app-local MSVC runtime
+        shell: pwsh
+        run: ./scripts/stage_windows_msvc_runtime.ps1 -BuildRoot ./target/release
+      - name: Verify runtime bundle
+        shell: pwsh
+        run: |
+          $root = "target/release"
+          @("stremio-native.exe", "libmpv-2.dll", "licenses/mpv/LICENSE.GPL", "licenses/mpv/LICENSE.LGPL") | ForEach-Object {
+            if (-not (Test-Path (Join-Path $root $_))) { throw "Missing release artifact: $_" }
+          }
+      - name: Provide Inno Setup for the installer
+        shell: pwsh
+        run: |
+          # create_setup.cmd needs ISCC.exe. GitHub's Windows images ship Inno
+          # Setup; the Blacksmith one does not, so install it when missing and
+          # hand the script an explicit ISCC_EXE instead of letting it probe.
+          $roots = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6",
+            "$env:ProgramFiles\Inno Setup 6"
+          )
+          function Find-Iscc {
+            foreach ($root in $roots) {
+              $candidate = Join-Path $root 'ISCC.exe'
+              if (Test-Path $candidate) { return $candidate }
+            }
+            return $null
+          }
+
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            Write-Output 'Inno Setup not present on the image; installing'
+            choco install innosetup --no-progress --yes
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe not found after installing Inno Setup; searched: $($roots -join '; ')"
+          }
+          Write-Output "Using Inno Setup at $iscc"
+          "ISCC_EXE=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build installer and updater archive
+        shell: cmd
+        run: |
+          set "SKIP_BUILD=1"
+          call setup\create_setup.cmd
+      - name: Prepare compatibility installer and checksum
+        shell: pwsh
+        run: |
+          $setup = @(Get-ChildItem artifacts -Filter 'StremioSetup-v*-x64.exe')
+          if ($setup.Count -ne 1) { throw 'Expected exactly one installer' }
+          $dest = 'artifacts/StremioSetup-v1.0.6-utf8-compat-x64.exe'
+          Copy-Item -LiteralPath $setup[0].FullName -Destination $dest
+          $hash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  StremioSetup-v1.0.6-utf8-compat-x64.exe" | Set-Content artifacts/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Stremio-Native-v1.0.6-UTF8-Compat-Windows-x64
+          path: |
+            artifacts/StremioSetup-v1.0.6-utf8-compat-x64.exe
+            artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
